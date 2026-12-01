@@ -206,6 +206,20 @@ public class PipelineRunSseService {
         if (terminal) {
             // 终态：由模板 DAG 骨架 + pipeline_task_run 运行数据组装
             workflowDetail = buildTerminalWorkflowDetail(run, version);
+            // 兜底：平台置终态（stop）先改 status 再异步落地 task_run，存在短暂窗口期 task_run 仍为空。
+            // 此时组装出的 status.nodes 为空，前端会把所有节点渲染成 Waiting，故回退到 snapshot
+            //（最后一次 Argo 同步数据，节点状态真实），等 task_run 落地 + revision 刷新后下一轮再推准确数据。
+            if (workflowDetail == null || isEmptyNodes(workflowDetail)) {
+                JsonNode snapshotDetail = buildSnapshotWorkflowDetail(run.getId(), version);
+                if (snapshotDetail != null) {
+                    // 用平台真实终态覆盖 snapshot 里的 Argo phase（stop 场景下为 Cancelled）
+                    JsonNode snapshotStatus = snapshotDetail.get("status");
+                    if (snapshotStatus instanceof ObjectNode) {
+                        ((ObjectNode) snapshotStatus).put("phase", run.getStatus());
+                    }
+                    workflowDetail = snapshotDetail;
+                }
+            }
         } else {
             // 非终态：从 snapshot 取（异步同步线程持续刷新）
             workflowDetail = buildSnapshotWorkflowDetail(run.getId(), version);
@@ -337,6 +351,14 @@ public class PipelineRunSseService {
         }
 
         return root;
+    }
+
+    /**
+     * 判断组装出的 workflowDetail 的 status.nodes 是否为空（即 task_run 尚未落地）。
+     */
+    private boolean isEmptyNodes(JsonNode workflowDetail) {
+        JsonNode nodes = workflowDetail.path("status").path("nodes");
+        return !nodes.isObject() || nodes.isEmpty();
     }
 
     /**
