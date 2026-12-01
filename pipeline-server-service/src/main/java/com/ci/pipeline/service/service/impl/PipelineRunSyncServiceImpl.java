@@ -158,10 +158,23 @@ public class PipelineRunSyncServiceImpl implements PipelineRunSyncService {
             // terminate 是异步操作，调用后 Argo 需要一点时间才把 workflow / 节点状态更新为终态。
             // 此处轮询等待 Argo 侧 phase 稳定（Failed/Error/Succeeded），确保落地时节点状态已更新。
             IoArgoprojWorkflowV1alpha1Workflow workflow = waitForArgoStable(run);
-            // 刷新快照 + 落地任务节点记录放在同一事务，保证数据一致性
+            // 刷新快照 + 落地任务节点记录 + 刷新 revision 放在同一事务，保证数据一致性
             new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
                 upsertSnapshot(pipelineRunId, workflow);
                 landTaskRuns(pipelineRunId, workflow);
+                // 落地后刷新 revision，触发 SSE 下一轮主动推送：stop() 先把 status 置为 Cancelled（revision+1），
+                // SSE 可能在 task_run 落地前就查到终态并推了空 nodes；此处再 bump 一次让前端拿到落地后的准确数据。
+                // 复用 updateForSync 的乐观锁语义（WHERE revision = 当前值）：所有业务字段为 null 时等价于「仅自增 revision」。
+                // 若 30s 等待期间被其它写入抢先（如 applyWorkflow 同步线程）导致 revision 已变，rows=0，
+                // 此时对方写入本身已刷新 revision、SSE 会由那次变更触发推送，故无需重试；只打日志便于排查。
+                PipelineRun bump = new PipelineRun();
+                bump.setId(pipelineRunId);
+                bump.setRevision(run.getRevision());
+                int bumped = pipelineRunRepository.updateForSync(bump);
+                if (bumped != 1) {
+                    log.info("终态落地后 revision 刷新未命中（已被其它写入刷新）, pipelineRunId={}, revision={}",
+                            pipelineRunId, run.getRevision());
+                }
             });
         } catch (Exception e) {
             log.warn("终态处理失败, pipelineRunId={}", pipelineRunId, e);
