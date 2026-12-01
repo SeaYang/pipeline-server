@@ -85,46 +85,106 @@ pipelineRunSyncService.handleTerminal(id);
 
 ## 4. 根因
 
-**终态数据的「状态」与「内容」不是原子更新的**：
+**终态数据的「状态」与「内容」不是原子更新的，且两套数据源对「未执行节点」的语义不一致**：
 
 1. `stop()` 第 4 步先把 `pipeline_run.status` 置为 Cancelled（终态），第 5 步才异步落地 `pipeline_task_run`；
    中间窗口期内 SSE 查到终态，走 `buildTerminalWorkflowDetail` 从空的 task_run 组装出空 `status.nodes`，
    前端渲染为全部 Waiting。
 2. `handleTerminal` 落地 task_run 后不 bump revision，SSE 没有触发条件主动推送修正数据，
    导致错误画面持续到下一次连接重建。
+3. `landTaskRuns` 只落地已产生 Pod 的节点，Argo 为未调度节点创建的 `Omitted` 节点**不入库**；
+   而非终态推送用的 snapshot 里是有的。终态从 snapshot 切到 task_run 后 Omitted 丢失，
+   前端按「无运行实例」兜底成 Waiting。snapshot 又会被清理，不能作为终态数据源。
 
 ## 5. 解决方案
 
-两处改动，分别解决「推错」和「不纠正」。
+三处改动，分别解决「推错」「不纠正」「Omitted 丢失」。
 
-### 5.1 SSE 终态组装：task_run 为空时回退到 snapshot
+### 5.0 第一版方案的回归（Omitted 变 Waiting）
 
-`PipelineRunSseService#buildDetailDTO` 终态分支，组装后检查 `status.nodes` 是否为空，
-为空则回退到 snapshot（最后一次 Argo 同步数据，节点状态真实），并用平台真实终态覆盖
-snapshot 里的 Argo phase（stop 场景下 Argo 是 Failed，平台是 Cancelled）：
+第一版只做了两件事：终态 task_run 为空时**回退 snapshot** + 落地后 bump revision。
+上线后出现新现象：终止后**短暂显示 Omitted，几秒后变成 Waiting**。
+
+原因是两套数据源语义不同：
+
+| 数据源 | Omitted 节点 | 持久性 |
+| --- | --- | --- |
+| `snapshot`（Argo 原始 Workflow） | ✅ 有（Argo 为未调度节点创建 `phase=Omitted` 的 Pod 节点） | ❌ 会被清理 |
+| `pipeline_task_run`（`landTaskRuns` 落地） | ❌ 没有（只落已产生 Pod 的节点，Omitted 不入库） | ✅ 持久 + 带日志 |
+
+窗口期回退 snapshot 时 Omitted 是对的；落地后 bump revision → SSE 切到 task_run 权威数据
+→ Omitted 节点查不到 → 前端按「无运行实例」渲染为 Waiting。**回退 snapshot 本身也是在
+依赖一个会被清理的数据源**，治标不治本。
+
+正确做法：终态展示需要的是「task_run 的持久性 + Omitted 的完整性」，
+应在组装 task_run 数据时**按模板 DAG 补齐 Omitted**，彻底不依赖 snapshot。
+
+### 5.1 终态组装：按模板 DAG 补 Omitted，不依赖 snapshot
+
+`PipelineRunSseService#buildTerminalWorkflowDetail`：组装完 task_run 节点后，遍历
+**入口模板**的 `dag.tasks`（与前端 `workflowFlow#getEntrypointTasks` 取数逻辑一致），
+凡是 task_run 里没有对应 `taskCode` 的，补一个 `phase=Omitted` 的 Pod 节点：
 
 ```java
-if (terminal) {
-    workflowDetail = buildTerminalWorkflowDetail(run, version);
-    // 兜底：平台置终态（stop）先改 status 再异步落地 task_run，存在短暂窗口期 task_run 仍为空。
-    // 此时组装出的 status.nodes 为空，前端会把所有节点渲染成 Waiting，故回退到 snapshot
-    if (workflowDetail == null || isEmptyNodes(workflowDetail)) {
-        JsonNode snapshotDetail = buildSnapshotWorkflowDetail(run.getId(), version);
-        if (snapshotDetail != null) {
-            JsonNode snapshotStatus = snapshotDetail.get("status");
-            if (snapshotStatus instanceof ObjectNode) {
-                ((ObjectNode) snapshotStatus).put("phase", run.getStatus());
-            }
-            workflowDetail = snapshotDetail;
-        }
+int omitted = 0;
+for (String taskName : listEntrypointDagTaskNames(tplSpec)) {
+    if (!nodes.has(taskName)) {
+        ObjectNode node = nodes.putObject(taskName);
+        node.put("id", taskName);
+        node.put("name", run.getName() + "." + taskName);
+        node.put("displayName", taskName);
+        node.put("type", "Pod");
+        node.put("phase", PipelineTaskRunStatusEnum.OMITTED.getCode());
+        omitted++;
     }
 }
 ```
 
-效果：窗口期内 SSE 推的是最后一份 Argo 快照，节点状态正确（已成功的仍 Succeeded），
-不再出现「全 Waiting」。
+DAG 骨架来自 `pipeline_template_version.templateDetail`（随版本持久化，不受 snapshot 清理影响）。
+终态分支**不再读取 snapshot**。
 
-### 5.2 handleTerminal：落地后刷新 revision，触发 SSE 主动推送
+### 5.2 pushLoop：终态但未落地时不推 DTO，等落地再推
+
+补 Omitted 有一个前提：task_run 必须已落地。窗口期 task_run 为空时若按 DAG 补 Omitted，
+会把**已成功的节点也误标为 Omitted**——所以不能靠 5.1 处理窗口期。
+
+而窗口期又**不能推送任何终态 DTO**，因为前后端都把「收到终态」当作结束信号：
+
+- 前端 `TERMINAL_PHASES.has(dto.status)` → `closeSse()`；
+- 后端 `pushLoop` `terminal → break`。
+
+一旦窗口期推了一个不完整的终态 DTO，连接双向关闭，落地后再推也无人接收。
+
+`PipelineRunSseService#pushLoop` 增加就绪判定：
+
+```java
+boolean terminalNotReady = false;
+if (terminal && !isTaskRunLanded(run)) {
+    if (terminalFirstSeenAt < 0) terminalFirstSeenAt = System.currentTimeMillis();
+    if (System.currentTimeMillis() - terminalFirstSeenAt < terminalReadyMaxWaitMillis) {
+        terminalNotReady = true;   // 只发心跳，不记录 lastRevision，不 break
+    } else {
+        log.warn("终态数据就绪等待超时（{}ms），强制推送", ...);
+    }
+}
+if (terminalNotReady) {
+    sendOk = sendHeartbeat(emitter);
+} else if (revisionChanged || lastRevision == -1) {
+    ...  // 正常组装并推送
+    lastRevision = ...;
+}
+...
+if (terminal && !terminalNotReady) break;   // 只在推送过完整数据后结束
+```
+
+- `isTaskRunLanded(run)`：`pipeline_task_run` 有记录即视为落地完成；
+- 未就绪时不记录 `lastRevision`，这样落地后 5.3 的 revision bump 能触发推送；
+- 60s 兜底强制推送，避免 task_run 极端为空（如所有节点都未调度）时永久等待。
+
+效果：窗口期内前端保持上一帧（Running 时的节点画面，节点状态正确），落地后收到
+一次性完整的终态数据，全程不会出现错误画面，也不会断连。
+
+### 5.3 handleTerminal：落地后刷新 revision，触发 SSE 主动推送
 
 `PipelineRunSyncServiceImpl#handleTerminal` 在事务内落地 task_run 后再 `updateForSync`
 一次（只带 id + revision，所有业务字段为 null），复用其**乐观锁语义**纯 bump revision：
@@ -155,45 +215,60 @@ new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
 > 说明：`handleTerminal` 开头 `selectById` 重新查库，此时 `stop()` 第 4 步已完成，
 > `run.getRevision()` 是当前值，乐观锁可以命中。bump 放在同一事务内保证「落地 + 刷新」原子。
 
-### 5.3 为什么两处都要改
+### 5.4 前端：状态标签优先取 DTO 顶层 status
 
-- 只改 5.1：窗口期不推错数据，但落地后 SSE 仍不会主动推（revision 没变），
-  前端停留在 snapshot（Argo phase 已被覆盖为 Cancelled，节点状态正确），
-  直到下次连接重建才切到 task_run 数据。视觉上无问题，但数据源不是终态权威源。
-- 只改 5.2：落地后会推正确数据，但窗口期内那一次推送仍然是「全 Waiting」，闪一下再恢复。
-- 两者结合：窗口期推 snapshot 兜底，落地后立刻推权威数据，全程无错误画面。
+`PipelineDetail.vue#currentPhase` 原为 `detail.status.phase ?? runDto.status`。
+窗口期 `workflowDetail` 不更新时 `detail` 停在 Running 帧，标签会滞后；
+改为优先取 `runDto.status`（平台权威状态），与 SSE 终态判断 `TERMINAL_PHASES.has(dto.status)` 对齐。
+
+### 5.5 三处如何配合
+
+| 阶段 | 数据源 | 节点画面 | 触发 |
+| --- | --- | --- | --- |
+| 终止前 | snapshot（Argo 实时） | 实时 | revision 变化 |
+| 终止后、落地前（窗口期） | 不推送 | 保持上一帧 | 心跳 |
+| 落地后 | task_run + DAG 补 Omitted | 完整终态 | 5.3 bump revision → 下一轮推送 → 关闭连接 |
 
 ## 6. 验证
 
 编译通过：
 
 ```
-mvn -pl pipeline-server-service -am compile
+mvn -pl pipeline-server-service -am compile      # 后端
+npm run type-check                               # 前端
 ```
 
 手工验证步骤（需 Argo 环境）：
 
 1. 触发一条多节点流水线，等前几个节点 Succeeded；
 2. 打开执行详情页保持 SSE 连接，点击「终止」；
-3. 观察：已成功的节点应**保持 Succeeded**，后续节点变为 Failed / 未执行，
-   不应出现「全部 Waiting」闪动；
-4. 等待 ≤5s，SSE 应自动推送一次修正数据（可看后端日志 `SSE 推送任务结束（终态）`）；
-5. 手动刷新页面，节点状态与第 4 步一致。
+3. 观察：已成功的节点应**保持 Succeeded**，后续未执行节点显示 **Omitted**（灰色），
+   正在被终止的节点显示 Failed；**不应出现「全部 Waiting」**，也不应「Omitted 闪成 Waiting」；
+4. 窗口期（`handleTerminal` 落地前，≤5s）节点画面保持终止前一帧，顶部状态标签变「已取消」；
+5. 落地后 SSE 推送一次完整终态数据并关闭连接（后端日志依次出现
+   `终态数据尚未就绪，等待 task_run 落地` → `SSE 推送任务结束（终态）`）；
+6. 手动刷新页面，节点状态与第 5 步一致（终态不再依赖 snapshot，清理后依旧正确）。
 
 ## 7. 要点小结
 
 - 前端的 `Waiting` 是「运行实例不存在」的兜底值，不是 Argo phase；「全 Waiting」= 后端推了空 `status.nodes`。
 - 平台扩展终态（Cancelled）由 `stop()` **同步**写入 DB，而节点数据（task_run）由 `handleTerminal`
   **异步**落地，两者之间有窗口期；SSE 以 DB status 作为「数据就绪」的判据是错误的。
-- 修复原则：**数据源切换（snapshot → task_run）必须以数据实际就绪为准，而非状态字段**；
-  同时任何落地动作都应刷新 revision，让 SSE 有明确的推送触发点。
+- **终态 DTO 是一次性信号**：前端收到就关 SSE，后端推完就 break。所以终态 DTO 必须一次性推对，
+  数据没就绪时宁可不推（发心跳），也不能推半成品。
+- 两套数据源语义不同：snapshot 是 Argo 原始全量（含 Omitted，会被清理），task_run 是持久权威
+  （不含 Omitted，带日志）。终态展示 = task_run + 模板 DAG 补 Omitted，**不要依赖 snapshot**。
+- 修复原则：**数据源切换必须以数据实际就绪为准，而非状态字段**；任何落地动作都应刷新 revision，
+  让 SSE 有明确的推送触发点。
 - 排查这类「状态对、数据错」的问题，先画清楚每个写入步骤的时序，再找 SSE / 轮询读取落在哪个区间。
 
 ## 8. 涉及文件
 
 | 文件 | 说明 |
 | --- | --- |
-| `pipeline-server-service/.../service/sse/PipelineRunSseService.java` | `buildDetailDTO`：终态 task_run 为空时回退 snapshot（本次修复 5.1） |
-| `pipeline-server-service/.../service/impl/PipelineRunSyncServiceImpl.java` | `handleTerminal`：落地后刷新 revision（本次修复 5.2） |
+| `pipeline-server-service/.../service/sse/PipelineRunSseService.java` | `buildTerminalWorkflowDetail`：按 DAG 补 Omitted（5.1）；`pushLoop`：终态未就绪只发心跳（5.2） |
+| `pipeline-server-service/.../service/impl/PipelineRunSyncServiceImpl.java` | `handleTerminal`：落地后刷新 revision（5.3） |
 | `pipeline-server-service/.../service/impl/PipelineRunServiceImpl.java` | `stop`：先置终态再异步落地，窗口期来源（未改动，理解时序需要） |
+| `pipeline-frontend/src/views/argo/PipelineDetail.vue` | `currentPhase`：优先取 DTO 顶层 status（5.4） |
 | `pipeline-frontend/src/utils/workflowFlow.ts` | `buildTaskNodes`：`runtime?.phase ?? WAITING_PHASE` 兜底逻辑（未改动） |
+| `pipeline-frontend/src/components/flow/PipelineFlowNode.vue` | `Omitted` 已有灰色 info 样式且不可查看日志（未改动） |
