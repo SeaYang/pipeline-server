@@ -1,6 +1,7 @@
 package com.ci.pipeline.service.service.sse;
 
 import com.ci.pipeline.common.enums.PipelineRunStatusEnum;
+import com.ci.pipeline.common.enums.PipelineTaskRunStatusEnum;
 import com.ci.pipeline.dao.entity.Pipeline;
 import com.ci.pipeline.dao.entity.PipelineRun;
 import com.ci.pipeline.dao.entity.PipelineRunSnapshot;
@@ -28,6 +29,8 @@ import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.stereotype.Service;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -125,6 +128,9 @@ public class PipelineRunSseService {
     private void pushLoop(String pipelineRunName, SseEmitter emitter, AtomicBoolean running) {
         long intervalMillis = Math.max(1, pipelineRunSyncProperties.getSyncIntervalSeconds()) * 1000L;
         int lastRevision = -1;
+        // 终态数据就绪等待兜底：handleTerminal 最长约 30s（waitForArgoStable）+ 抓 Pod 日志，超时后强制推送避免永久等待
+        final long terminalReadyMaxWaitMillis = 60 * 1000L;
+        long terminalFirstSeenAt = -1;
         log.info("SSE 推送任务启动, pipelineRunName={}", pipelineRunName);
 
         try {
@@ -140,8 +146,29 @@ public class PipelineRunSseService {
                 boolean terminal = status != null && status.isTerminal();
                 boolean revisionChanged = run.getRevision() != null && run.getRevision() != lastRevision;
 
+                // 终态但 task_run 尚未落地（stop 先置终态、handleTerminal 异步落地）：
+                // 此时不能推终态 DTO——前端收到终态会关闭 SSE，后端 pushLoop 也会结束，
+                // 之后落地再推也无人接收。故本轮只发心跳、不记录 lastRevision、不结束循环，
+                // 等落地 + revision 刷新后再推完整数据。
+                boolean terminalNotReady = false;
+                if (terminal && !isTaskRunLanded(run)) {
+                    if (terminalFirstSeenAt < 0) {
+                        terminalFirstSeenAt = System.currentTimeMillis();
+                        log.info("终态数据尚未就绪，等待 task_run 落地, pipelineRunName={}, revision={}",
+                                pipelineRunName, run.getRevision());
+                    }
+                    if (System.currentTimeMillis() - terminalFirstSeenAt < terminalReadyMaxWaitMillis) {
+                        terminalNotReady = true;
+                    } else {
+                        log.warn("终态数据就绪等待超时（{}ms），强制推送, pipelineRunName={}, revision={}",
+                                terminalReadyMaxWaitMillis, pipelineRunName, run.getRevision());
+                    }
+                }
+
                 boolean sendOk;
-                if (revisionChanged || lastRevision == -1) {
+                if (terminalNotReady) {
+                    sendOk = sendHeartbeat(emitter);
+                } else if (revisionChanged || lastRevision == -1) {
                     // revision 变化或首次：组装并推送完整数据
                     PipelineRunDetailDTO dto = buildDetailDTO(run);
                     if (dto != null) {
@@ -161,8 +188,8 @@ public class PipelineRunSseService {
                     break;
                 }
 
-                // 终态：推送最后一次后结束
-                if (terminal) {
+                // 终态且已推送完整数据：结束
+                if (terminal && !terminalNotReady) {
                     log.info("SSE 推送任务结束（终态）, pipelineRunName={}, status={}", pipelineRunName, run.getStatus());
                     break;
                 }
@@ -204,22 +231,8 @@ public class PipelineRunSseService {
 
         JsonNode workflowDetail;
         if (terminal) {
-            // 终态：由模板 DAG 骨架 + pipeline_task_run 运行数据组装
+            // 终态：由模板 DAG 骨架 + pipeline_task_run 运行数据组装（不依赖 snapshot，snapshot 可能被清理）
             workflowDetail = buildTerminalWorkflowDetail(run, version);
-            // 兜底：平台置终态（stop）先改 status 再异步落地 task_run，存在短暂窗口期 task_run 仍为空。
-            // 此时组装出的 status.nodes 为空，前端会把所有节点渲染成 Waiting，故回退到 snapshot
-            //（最后一次 Argo 同步数据，节点状态真实），等 task_run 落地 + revision 刷新后下一轮再推准确数据。
-            if (workflowDetail == null || isEmptyNodes(workflowDetail)) {
-                JsonNode snapshotDetail = buildSnapshotWorkflowDetail(run.getId(), version);
-                if (snapshotDetail != null) {
-                    // 用平台真实终态覆盖 snapshot 里的 Argo phase（stop 场景下为 Cancelled）
-                    JsonNode snapshotStatus = snapshotDetail.get("status");
-                    if (snapshotStatus instanceof ObjectNode) {
-                        ((ObjectNode) snapshotStatus).put("phase", run.getStatus());
-                    }
-                    workflowDetail = snapshotDetail;
-                }
-            }
         } else {
             // 非终态：从 snapshot 取（异步同步线程持续刷新）
             workflowDetail = buildSnapshotWorkflowDetail(run.getId(), version);
@@ -313,10 +326,11 @@ public class PipelineRunSseService {
         }
 
         // 从 templateDetail 提取 storedWorkflowTemplateSpec（DAG 定义，前端节点全集来源）
+        JsonNode tplSpec = null;
         if (version != null && version.getTemplateDetail() != null) {
             try {
                 JsonNode tplRoot = objectMapper.readTree(version.getTemplateDetail());
-                JsonNode tplSpec = tplRoot.path("spec");
+                tplSpec = tplRoot.path("spec");
                 if (!tplSpec.isMissingNode()) {
                     // 前端 workflowToFlow 从 status.storedWorkflowTemplateSpec 取 DAG 定义
                     status.set("storedWorkflowTemplateSpec", tplSpec);
@@ -350,15 +364,75 @@ public class PipelineRunSseService {
             parseParameters(node, "outputs", task.getOutputs());
         }
 
+        // DAG 中定义但 task_run 未落地的任务 = 未执行到（Argo 语义为 Omitted）。
+        // landTaskRuns 只落地已产生 Pod 的节点，Omitted/Skipped 节点不会入库，
+        // 若不补齐前端会按「无运行实例」渲染成 Waiting。以模板 DAG 为准（不依赖 snapshot，snapshot 可能被清理）。
+        int omitted = 0;
+        for (String taskName : listEntrypointDagTaskNames(tplSpec)) {
+            if (!nodes.has(taskName)) {
+                ObjectNode node = nodes.putObject(taskName);
+                node.put("id", taskName);
+                node.put("name", run.getName() + "." + taskName);
+                node.put("displayName", taskName);
+                node.put("type", "Pod");
+                node.put("phase", PipelineTaskRunStatusEnum.OMITTED.getCode());
+                omitted++;
+            }
+        }
+        log.debug("终态 workflowDetail 组装完成, pipelineRunId={}, landed={}, omitted={}", run.getId(), taskRuns.size(), omitted);
+
         return root;
     }
 
     /**
-     * 判断组装出的 workflowDetail 的 status.nodes 是否为空（即 task_run 尚未落地）。
+     * 判断终态 run 的 task_run 是否已落地（即 handleTerminal 是否已完成）。
+     * <p>stop() 先同步置终态、再由 handleTerminal 异步落地 task_run，窗口期内 task_run 为空。
+     * 以 task_run 是否有记录作为「落地完成」信号。
+     *
+     * @return 已落地返回 true
      */
-    private boolean isEmptyNodes(JsonNode workflowDetail) {
-        JsonNode nodes = workflowDetail.path("status").path("nodes");
-        return !nodes.isObject() || nodes.isEmpty();
+    private boolean isTaskRunLanded(PipelineRun run) {
+        List<PipelineTaskRun> taskRuns = pipelineTaskRunRepository.selectByPipelineRunId(run.getId());
+        return taskRuns != null && !taskRuns.isEmpty();
+    }
+
+    /**
+     * 按「入口模板」取 dag.tasks[].name（与前端 workflowFlow#getEntrypointTasks 逻辑一致），
+     * 作为节点全集；入口模板缺失时退回所有模板的 dag.tasks。
+     */
+    private List<String> listEntrypointDagTaskNames(JsonNode tplSpec) {
+        if (tplSpec == null || tplSpec.isMissingNode()) {
+            return Collections.emptyList();
+        }
+        JsonNode templates = tplSpec.path("templates");
+        String entrypoint = tplSpec.path("entrypoint").asText("main");
+        JsonNode main = null;
+        for (JsonNode tpl : templates) {
+            if (entrypoint.equals(tpl.path("name").asText())) {
+                main = tpl;
+                break;
+            }
+        }
+        Set<String> names = new java.util.LinkedHashSet<>();
+        JsonNode source = main != null ? main.path("dag").path("tasks") : null;
+        if (source == null || source.isMissingNode()) {
+            // 退回：遍历所有模板的 dag.tasks
+            for (JsonNode tpl : templates) {
+                collectDagTaskNames(tpl.path("dag").path("tasks"), names);
+            }
+        } else {
+            collectDagTaskNames(source, names);
+        }
+        return new ArrayList<>(names);
+    }
+
+    private void collectDagTaskNames(JsonNode tasks, Set<String> out) {
+        for (JsonNode task : tasks) {
+            String name = task.path("name").asText(null);
+            if (name != null && !name.isEmpty()) {
+                out.add(name);
+            }
+        }
     }
 
     /**
